@@ -29,7 +29,7 @@ DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 DB_DRIVER = os.getenv(
     "DB_DRIVER",
-    "ODBC Driver 18 for SQL Server"
+    "ODBC Driver 17 for SQL Server"
 )
 
 if not ANTHROPIC_API_KEY or not CLAUDE_MODEL:
@@ -95,7 +95,7 @@ def test_database_connection():
 # =========================================================
 
 @st.cache_data(ttl=300)
-def get_database_schema():
+def get_database_schema():    
 
     query = """
     SELECT
@@ -138,6 +138,14 @@ def get_database_schema():
 
     return schema
 
+    schema = get_database_schema()
+
+    raw_response = ask_claude_to_generate_sql(
+        question,
+        schema
+    )
+
+
 
 # =========================================================
 # 6. GENERATE SQL USING CLAUDE
@@ -172,35 +180,47 @@ def ask_claude_to_generate_sql(
     """
 
     message = client.messages.create(
-        model=CLAUDE_MODEL,
-        max_tokens=3000,
-        system=system_prompt,
-        messages=[
-            {
-                "role": "user",
-                "content": f"""
-                DATABASE SCHEMA:
+    model=CLAUDE_MODEL,
+    max_tokens=2000,
 
-                {json.dumps(database_schema, indent=2)}
+    system=system_prompt,
 
-                USER QUESTION:
+    messages=[
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "DATABASE SCHEMA:\n"
+                        + json.dumps(
+                            database_schema,
+                            indent=2,
+                            sort_keys=True
+                        )
+                    ),
+                    "cache_control": {
+                        "type": "ephemeral"
+                    }
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        "USER QUESTION:\n"
+                        + user_question
+                    )
+                }
+            ]
+        }
+    ]
+)
 
-                {user_question}
-                """
-            }
-        ]
-    )
-
-    # Extract only TextBlock content
+    # Extract TextBlock
     response_text = ""
 
     for block in message.content:
-
         if block.type == "text":
             response_text += block.text
-
-    if not response_text:
-        raise ValueError("Claude returned no text response")
 
     return response_text
 
@@ -317,7 +337,12 @@ def validate_sql(sql, database_schema):
 # 9. EXECUTE SQL QUERY
 # =========================================================
 
-def execute_sql(sql, database_schema):
+@st.cache_data(ttl=60, show_spinner=False)
+def execute_sql_cached(sql, database_schema_json):
+
+    database_schema = json.loads(
+        database_schema_json
+    )
 
     valid, result = validate_sql(
         sql,
@@ -338,7 +363,7 @@ def execute_sql(sql, database_schema):
             conn
         )
 
-    return df, result
+    return df
 
 
 # =========================================================
@@ -446,6 +471,89 @@ try:
         len(schema)
     )
 
+
+    import re
+
+    def select_relevant_tables(question, schema, top_k=10):
+
+        synonyms = {
+            "company": ["companies", "organization", "account"],
+            "companies": ["company", "organization", "account"],
+            "customer": ["customers", "client", "crm"],
+            "sales": ["sale", "invoice", "order", "revenue"],
+            "purchase": ["purchases", "supplier", "vendor"],
+            "supplier": ["suppliers", "vendor", "purchase"],
+            "product": ["products", "item", "inventory"],
+            "stock": ["inventory", "product", "warehouse"],
+            "employee": ["employees", "staff", "hrm"],
+            "attendance": ["employee", "attendance", "leave"],
+            "accounting": ["accounts", "journal", "ledger"],
+            "payment": ["payments", "receipt", "invoice"],
+        }
+
+        words = set(
+            re.findall(r"[a-zA-Z0-9_]+", question.lower())
+        )
+
+        expanded_words = set(words)
+
+        for word in words:
+            expanded_words.update(
+                synonyms.get(word, [])
+            )
+
+        scores = []
+
+        for table_name, columns in schema.items():
+
+            table_words = set(
+                re.findall(
+                    r"[a-zA-Z0-9_]+",
+                    table_name.lower().replace(".", " ")
+                )
+            )
+
+            column_words = set()
+
+            for column in columns:
+                column_words.update(
+                    re.findall(
+                        r"[a-zA-Z0-9_]+",
+                        column["column"].lower()
+                    )
+                )
+
+            table_score = len(
+                expanded_words & table_words
+            ) * 5
+
+            column_score = len(
+                expanded_words & column_words
+            )
+
+            total_score = table_score + column_score
+
+            if total_score > 0:
+                scores.append(
+                    (table_name, total_score)
+                )
+
+        scores.sort(
+            key=lambda item: item[1],
+            reverse=True
+        )
+
+        selected_tables = [
+            table_name
+            for table_name, score in scores[:top_k]
+        ]
+
+        return {
+            table: schema[table]
+            for table in selected_tables
+        }
+
+
     with st.sidebar.expander("View Database Tables"):
 
         for table_name in schema.keys():
@@ -499,9 +607,17 @@ if question:
             # STEP 1: Generate SQL
             with st.spinner("Claude is generating SQL..."):
 
+                # Select relevant tables
+                relevant_schema = select_relevant_tables(
+                    question,
+                    schema,
+                    top_k=10
+                )
+
+                # Send only relevant schema to Claude
                 raw_response = ask_claude_to_generate_sql(
                     question,
-                    schema
+                    relevant_schema
                 )
 
                 response_json = parse_claude_response(
@@ -529,10 +645,15 @@ if question:
                 # STEP 2: Validate and execute SQL
                 with st.spinner("Executing SQL query..."):
 
-                    df, safe_sql = execute_sql(
+                    df = execute_sql_cached(
                         sql,
-                        schema
+                        json.dumps(relevant_schema, sort_keys=True)
                     )
+
+                    safe_sql = validate_sql(
+                        sql,
+                        relevant_schema
+                    )[1]
 
                 # STEP 3: Generate report
                 with st.spinner("Generating business report..."):
@@ -625,7 +746,16 @@ if question:
             st.error(
                 f"Unable to generate report: {error_message}"
             )
+        relevant_schema = select_relevant_tables(
+            question,
+            schema,
+            top_k=10
+        )
 
+        raw_response = ask_claude_to_generate_sql(
+            question,
+            relevant_schema
+        )
 
 # =========================================================
 # 14. CLEAR CHAT
@@ -636,3 +766,79 @@ if st.sidebar.button("Clear Chat"):
     st.session_state.messages = []
 
     st.rerun()
+#=============================================================
+# 15. Relevent table select 
+#=============================================================
+
+import re
+
+def select_relevant_tables(question, schema, top_k=10):
+
+    # Business vocabulary and synonyms
+    synonyms = {
+        "company": ["companies", "organization", "account"],
+        "companies": ["company", "organization", "account"],
+        "customer": ["customers", "client", "crm"],
+        "sales": ["sale", "invoice", "order", "revenue"],
+        "purchase": ["purchases", "supplier", "vendor"],
+        "supplier": ["suppliers", "vendor", "purchase"],
+        "product": ["products", "item", "inventory"],
+        "stock": ["inventory", "product", "warehouse"],
+        "employee": ["employees", "staff", "hrm"],
+        "attendance": ["employee", "attendance", "leave"],
+        "accounting": ["accounts", "journal", "ledger"],
+        "payment": ["payments", "receipt", "invoice"],
+    }
+
+    words = set(re.findall(r"[a-zA-Z0-9_]+", question.lower()))
+
+    expanded_words = set(words)
+
+    for word in words:
+        expanded_words.update(synonyms.get(word, []))
+
+    scores = []
+
+    for table_name, columns in schema.items():
+
+        table_words = set(
+            re.findall(
+                r"[a-zA-Z0-9_]+",
+                table_name.lower().replace(".", " ")
+            )
+        )
+
+        column_words = set()
+
+        for column in columns:
+            column_words.update(
+                re.findall(
+                    r"[a-zA-Z0-9_]+",
+                    column["column"].lower()
+                )
+            )
+
+        table_score = len(expanded_words & table_words) * 5
+        column_score = len(expanded_words & column_words)
+
+        total_score = table_score + column_score
+
+        if total_score > 0:
+            scores.append(
+                (table_name, total_score)
+            )
+
+    scores.sort(
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    selected_tables = [
+        table_name
+        for table_name, score in scores[:top_k]
+    ]
+
+    return {
+        table: schema[table]
+        for table in selected_tables
+    }
