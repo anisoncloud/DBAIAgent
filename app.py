@@ -79,6 +79,71 @@ client = Anthropic(
 # 4. DATABASE CONNECTION TEST
 # =========================================================
 
+import os
+import urllib.parse
+
+import streamlit as st
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
+
+
+def get_db_engine():
+
+    try:
+        server = os.getenv("DB_SERVER")
+        database = os.getenv("DB_NAME")
+        username = os.getenv("DB_USER")
+        password = os.getenv("DB_PASSWORD")
+        driver = os.getenv(
+            "DB_DRIVER",
+            "ODBC Driver 17 for SQL Server"
+        )
+
+        connection_string = (
+            f"DRIVER={{{driver}}};"
+            f"SERVER={server};"
+            f"DATABASE={database};"
+            f"UID={username};"
+            f"PWD={password};"
+            "Encrypt=yes;"
+            "TrustServerCertificate=yes;"
+        )
+
+        encoded_connection = urllib.parse.quote_plus(
+            connection_string
+        )
+
+        connection_url = URL.create(
+                    "mssql+pyodbc",
+                    username=DB_USER,
+                    password=DB_PASSWORD,
+                    host=DB_SERVER,
+                    database=DB_NAME,
+                    query={
+                        "driver": DB_DRIVER,
+                        "TrustServerCertificate": "yes"
+                    }
+                )
+
+        engine = create_engine(
+            connection_url,
+            pool_pre_ping=True
+        )
+
+        # Connection test
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+
+        return engine
+
+    except Exception as e:
+
+        st.error(f"Database connection failed: {e}")
+
+        raise
+
+
 def test_database_connection():
 
     with engine.connect() as conn:
@@ -95,7 +160,72 @@ def test_database_connection():
 # =========================================================
 
 @st.cache_data(ttl=300)
-def get_database_schema():    
+
+# def get_database_schema():    
+
+#     query = """
+#     SELECT
+#         TABLE_SCHEMA,
+#         TABLE_NAME,
+#         COLUMN_NAME,
+#         DATA_TYPE,
+#         IS_NULLABLE
+#     FROM INFORMATION_SCHEMA.COLUMNS
+#     ORDER BY
+#         TABLE_SCHEMA,
+#         TABLE_NAME,
+#         ORDINAL_POSITION
+#     """
+
+#     with engine.connect() as conn:
+
+#         df = pd.read_sql_query(
+#             query,
+#             conn
+#         )
+
+#     schema = {}
+
+#     for _, row in df.iterrows():
+
+#         table_name = (
+#             f"{row['TABLE_SCHEMA']}."
+#             f"{row['TABLE_NAME']}"
+#         )
+
+#         if table_name not in schema:
+#             schema[table_name] = []
+
+#         schema[table_name].append({
+#             "column": row["COLUMN_NAME"],
+#             "type": row["DATA_TYPE"],
+#             "nullable": row["IS_NULLABLE"]
+#         })
+
+#     return schema
+
+
+# if not schema:
+#         raise ValueError(
+#             "Database schema is empty. "
+#             "Please check database connection and permissions."
+#         )
+
+#     if "dbo.AspNetRoles" not in schema:
+#         print("AspNetRoles table not found in schema.")
+
+#     schema = get_database_schema()
+
+#     raw_response = ask_claude_to_generate_sql(
+#         question,
+#         schema
+#     )
+
+def get_database_schema():
+
+    engine = get_db_engine()
+
+    schema_info = {}
 
     query = """
     SELECT
@@ -103,47 +233,45 @@ def get_database_schema():
         TABLE_NAME,
         COLUMN_NAME,
         DATA_TYPE,
-        IS_NULLABLE
+        IS_NULLABLE,
+        ORDINAL_POSITION
     FROM INFORMATION_SCHEMA.COLUMNS
     ORDER BY
         TABLE_SCHEMA,
         TABLE_NAME,
-        ORDINAL_POSITION
+        ORDINAL_POSITION;
     """
 
-    with engine.connect() as conn:
+    with engine.connect() as connection:
 
-        df = pd.read_sql_query(
-            query,
-            conn
+        result = connection.execute(
+            text(query)
         )
 
-    schema = {}
+        rows = result.fetchall()
 
-    for _, row in df.iterrows():
+        for row in rows:
 
-        table_name = (
-            f"{row['TABLE_SCHEMA']}."
-            f"{row['TABLE_NAME']}"
-        )
+            table_name = f"{row.TABLE_SCHEMA}.{row.TABLE_NAME}"
 
-        if table_name not in schema:
-            schema[table_name] = []
+            if table_name not in schema_info:
+                schema_info[table_name] = []
 
-        schema[table_name].append({
-            "column": row["COLUMN_NAME"],
-            "type": row["DATA_TYPE"],
-            "nullable": row["IS_NULLABLE"]
-        })
+            schema_info[table_name].append({
 
-    return schema
+                "column": row.COLUMN_NAME,
 
-    schema = get_database_schema()
+                "data_type": row.DATA_TYPE,
 
-    raw_response = ask_claude_to_generate_sql(
-        question,
-        schema
-    )
+                "nullable": row.IS_NULLABLE,
+
+                "position": row.ORDINAL_POSITION
+
+            })
+
+    return schema_info
+
+    
 
 
 
@@ -842,3 +970,373 @@ def select_relevant_tables(question, schema, top_k=10):
         table: schema[table]
         for table in selected_tables
     }
+
+#===============================================
+# Database Relationship
+#=================================================
+
+def get_database_relationships():
+    engine = get_db_engine()
+    relationships = {
+        "primary_keys": {},
+        "foreign_keys": []
+    }
+
+    # ---------------------------------
+    # 1. Get Primary Keys
+    # ---------------------------------
+
+    pk_query = """
+    SELECT
+        s.name AS schema_name,
+        t.name AS table_name,
+        c.name AS column_name,
+        ic.key_ordinal
+    FROM sys.key_constraints kc
+
+    INNER JOIN sys.tables t
+        ON kc.parent_object_id = t.object_id
+
+    INNER JOIN sys.schemas s
+        ON t.schema_id = s.schema_id
+
+    INNER JOIN sys.index_columns ic
+        ON kc.parent_object_id = ic.object_id
+        AND kc.unique_index_id = ic.index_id
+
+    INNER JOIN sys.columns c
+        ON ic.object_id = c.object_id
+        AND ic.column_id = c.column_id
+
+    WHERE kc.type = 'PK'
+
+    ORDER BY
+        s.name,
+        t.name,
+        ic.key_ordinal;
+    """
+
+    # ---------------------------------
+    # 2. Get Foreign Keys
+    # ---------------------------------
+
+    fk_query = """
+    SELECT
+        ps.name AS parent_schema,
+        pt.name AS parent_table,
+        pc.name AS parent_column,
+
+        rs.name AS referenced_schema,
+        rt.name AS referenced_table,
+        rc.name AS referenced_column,
+
+        fk.name AS foreign_key_name
+
+    FROM sys.foreign_keys fk
+
+    INNER JOIN sys.foreign_key_columns fkc
+        ON fk.object_id = fkc.constraint_object_id
+
+    INNER JOIN sys.tables pt
+        ON fkc.parent_object_id = pt.object_id
+
+    INNER JOIN sys.schemas ps
+        ON pt.schema_id = ps.schema_id
+
+    INNER JOIN sys.columns pc
+        ON fkc.parent_object_id = pc.object_id
+        AND fkc.parent_column_id = pc.column_id
+
+    INNER JOIN sys.tables rt
+        ON fkc.referenced_object_id = rt.object_id
+
+    INNER JOIN sys.schemas rs
+        ON rt.schema_id = rs.schema_id
+
+    INNER JOIN sys.columns rc
+        ON fkc.referenced_object_id = rc.object_id
+        AND fkc.referenced_column_id = rc.column_id
+
+    ORDER BY
+        pt.name,
+        fk.name,
+        fkc.constraint_column_id;
+    """
+
+    with engine.connect() as connection:
+
+        # Read Primary Keys
+        pk_result = connection.execute(text(pk_query))
+
+        for row in pk_result.fetchall():
+
+            table_name = (
+                f"{row.schema_name}.{row.table_name}"
+            )
+
+            if table_name not in relationships["primary_keys"]:
+                relationships["primary_keys"][table_name] = []
+
+            relationships["primary_keys"][table_name].append(
+                row.column_name
+            )
+
+        # Read Foreign Keys
+        fk_result = connection.execute(text(fk_query))
+
+        for row in fk_result.fetchall():
+
+            relationships["foreign_keys"].append({
+
+                "foreign_key_name": row.foreign_key_name,
+
+                "from_table": (
+                    f"{row.parent_schema}.{row.parent_table}"
+                ),
+
+                "from_column": row.parent_column,
+
+                "to_table": (
+                    f"{row.referenced_schema}.{row.referenced_table}"
+                ),
+
+                "to_column": row.referenced_column
+
+            })
+
+    return relationships
+
+
+
+#============================================
+#Schema Test
+#============================================
+schema = get_database_schema()
+
+relationships = get_database_relationships()
+
+st.subheader("Database Relationship Test")
+
+st.write("Total Tables:", len(schema))
+
+st.write(
+    "Tables with Primary Keys:",
+    len(relationships["primary_keys"])
+)
+
+st.write(
+    "Total Primary Key Columns:",
+    sum(
+        len(columns)
+        for columns in relationships["primary_keys"].values()
+    )
+)
+
+st.write(
+    "Total Foreign Key Relationships:",
+    len(relationships["foreign_keys"])
+)
+
+st.subheader("Primary Keys")
+st.json(relationships["primary_keys"])
+
+st.subheader("Foreign Keys")
+st.json(relationships["foreign_keys"])
+
+#=============================================================================
+#======Business Description Dictionary======================================
+#==============================================
+def get_business_descriptions():
+
+    return {
+
+        "AspNetUsers":
+            "Stores registered system users and their account information.",
+
+        "AspNetRoles":
+            "Stores all roles created in the ERP system.",
+
+        "AspNetUserRoles":
+            "Maps users to their assigned roles.",
+
+        "AspNetUserClaims":
+            "Stores individual claims assigned to users.",
+
+        "AspNetRoleClaims":
+            "Stores permissions or claims assigned to roles.",
+
+        "Employees":
+            "Stores employee information and employment details.",
+
+        "Customers":
+            "Stores customer information.",
+
+        "Suppliers":
+            "Stores supplier information.",
+
+        "SalesInvoices":
+            "Stores sales invoices issued to customers.",
+
+        "PurchaseOrders":
+            "Stores purchase orders created for suppliers."
+
+    }
+
+
+#=========================================
+# Business Knowledge Function
+#============================================
+
+def get_database_knowledge(schema, relationships):
+
+    business_descriptions = {
+        "AspNetUsers":
+            "Stores registered system users.",
+        "AspNetRoles":
+            "Stores all roles created in the ERP system.",
+        "AspNetUserRoles":
+            "Maps users to their assigned roles.",
+
+        "AspNetUserClaims":
+            "Stores claims assigned to users.",
+
+        "AspNetRoleClaims":
+            "Stores permissions or claims assigned to roles.",
+
+        "Employees":
+            "Stores employee information and employment details.",
+
+        "Customers":
+            "Stores customer information.",
+
+        "Suppliers":
+            "Stores supplier information.",
+
+        "SalesInvoices":
+            "Stores sales invoices issued to customers.",
+
+        "PurchaseOrders":
+            "Stores purchase orders created for suppliers."
+    }
+
+    knowledge = {
+        "tables": {},
+        "relationships": relationships["foreign_keys"]
+    }
+
+    for full_table_name, columns in schema.items():
+
+        # dbo.AspNetRoles থেকে AspNetRoles বের করা
+        table_name = full_table_name.split(".")[-1]
+
+        description = business_descriptions.get(
+            table_name,
+            "Business description not yet defined. "
+            "Use table and column names to understand its structure."
+        )
+
+        knowledge["tables"][full_table_name] = {
+
+            "description": description,
+
+            "columns": columns,
+
+            "primary_keys": relationships[
+                "primary_keys"
+            ].get(full_table_name, [])
+
+        }
+
+    return knowledge
+
+#===========================================
+# Format database knowledge for Claude
+#=============================================
+
+def format_database_knowledge(knowledge):
+
+    return json.dumps(
+        knowledge,
+        indent=2,
+        ensure_ascii=False
+    )
+#===========================================
+# knowledge Layer Test
+#==========================================
+schema = get_database_schema()
+
+relationships = get_database_relationships()
+
+knowledge = get_database_knowledge(
+    schema,
+    relationships
+)
+
+knowledge_text = format_database_knowledge(
+    knowledge
+)
+
+st.subheader("Database Knowledge Layer Test")
+
+st.write(
+    "Total Tables:",
+    len(knowledge["tables"])
+)
+
+st.write(
+    "Total Relationships:",
+    len(knowledge["relationships"])
+)
+
+st.write(
+    "Knowledge Size:",
+    len(knowledge_text),
+    "characters"
+)
+
+# st.subheader("Role Table Knowledge")
+
+# st.json(
+#     knowledge["tables"].get(
+#         "dbo.AspNetRoles",
+#         "AspNetRoles not found"
+#     )
+# )
+st.subheader("Role Table Knowledge")
+
+role_table = None
+
+for table_name, table_info in knowledge["tables"].items():
+
+    if table_name.split(".")[-1].lower() == "aspnetroles":
+
+        role_table = table_info
+
+        st.write("Table Name:", table_name)
+
+        st.write("Description:", role_table["description"])
+
+        st.write("Primary Keys:", role_table["primary_keys"])
+
+        st.write("Columns:")
+
+        st.dataframe(role_table["columns"])
+
+        break
+
+if role_table is None:
+
+    st.warning("AspNetRoles table not found.")
+
+st.subheader("User Role Relationships")
+
+role_relationships = [
+    relation
+    for relation in knowledge["relationships"]
+    if "AspNetRole" in relation["from_table"]
+    or "AspNetRole" in relation["to_table"]
+    or "AspNetUser" in relation["from_table"]
+    or "AspNetUser" in relation["to_table"]
+]
+
+st.json(role_relationships)
