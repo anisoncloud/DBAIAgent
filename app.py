@@ -1182,6 +1182,7 @@ def get_business_descriptions():
 
     }
 
+    
 
 #=========================================
 # Business Knowledge Function
@@ -1190,10 +1191,13 @@ def get_business_descriptions():
 def get_database_knowledge(schema, relationships):
 
     business_descriptions = {
+
         "AspNetUsers":
             "Stores registered system users.",
+
         "AspNetRoles":
             "Stores all roles created in the ERP system.",
+
         "AspNetUserRoles":
             "Maps users to their assigned roles.",
 
@@ -1224,20 +1228,29 @@ def get_database_knowledge(schema, relationships):
         "relationships": relationships["foreign_keys"]
     }
 
+    # Process all database tables
     for full_table_name, columns in schema.items():
 
-        # dbo.AspNetRoles থেকে AspNetRoles বের করা
-        table_name = full_table_name.split(".")[-1]
+        # Separate schema name and table name
+        parts = full_table_name.split(".", 1)
 
-        description = business_descriptions.get(
-            table_name,
-            "Business description not yet defined. "
-            "Use table and column names to understand its structure."
+        schema_name = parts[0]
+
+        table_name = (
+            parts[1] if len(parts) > 1 else parts[0]
         )
 
+        # Build table knowledge
         knowledge["tables"][full_table_name] = {
 
-            "description": description,
+            "schema_name": schema_name,
+
+            "table_name": table_name,
+
+            "description": business_descriptions.get(
+                table_name,
+                "Business description not yet defined."
+            ),
 
             "columns": columns,
 
@@ -1302,31 +1315,37 @@ st.write(
 #         "AspNetRoles not found"
 #     )
 # )
-st.subheader("Role Table Knowledge")
+st.subheader("Role Table Discovery")
 
-role_table = None
+role_tables = {}
 
-for table_name, table_info in knowledge["tables"].items():
+for full_table_name, table_info in knowledge["tables"].items():
 
-    if table_name.split(".")[-1].lower() == "aspnetroles":
+    table_name = table_info["table_name"]
 
-        role_table = table_info
+    if "role" in table_name.lower():
 
-        st.write("Table Name:", table_name)
+        role_tables[full_table_name] = table_info
 
-        st.write("Description:", role_table["description"])
+if role_tables:
 
-        st.write("Primary Keys:", role_table["primary_keys"])
+    for full_name, info in role_tables.items():
 
-        st.write("Columns:")
+        st.write("Full Table Name:", full_name)
 
-        st.dataframe(role_table["columns"])
+        st.write("Schema:", info["schema_name"])
 
-        break
+        st.write("Table:", info["table_name"])
 
-if role_table is None:
+        st.write("Description:", info["description"])
 
-    st.warning("AspNetRoles table not found.")
+        st.write("Primary Keys:", info["primary_keys"])
+
+        st.dataframe(info["columns"])
+
+else:
+
+    st.warning("No Role-related tables found.")
 
 st.subheader("User Role Relationships")
 
