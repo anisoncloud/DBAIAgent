@@ -1,17 +1,33 @@
+"""
+ERP AI Business Assistant
+Natural language -> SQL (Claude) -> SQL Server -> Business report + data + chart
+"""
 
 import os
 import re
 import json
+
 import pandas as pd
-import streamlit as st
 import plotly.express as px
 import sqlglot
+import streamlit as st
 
-from dotenv import load_dotenv
 from anthropic import Anthropic
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlglot import exp
+
+
+# =========================================================
+# 0. PAGE CONFIG (must be the first Streamlit call)
+# =========================================================
+
+st.set_page_config(
+    page_title="ERP AI Business Assistant",
+    page_icon="📊",
+    layout="wide",
+)
 
 
 # =========================================================
@@ -27,330 +43,354 @@ DB_SERVER = os.getenv("DB_SERVER")
 DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
-DB_DRIVER = os.getenv(
-    "DB_DRIVER",
-    "ODBC Driver 17 for SQL Server"
-)
+DB_DRIVER = os.getenv("DB_DRIVER", "ODBC Driver 17 for SQL Server")
+
+MAX_ROWS = 200            # maximum rows returned to the user
+REPORT_SAMPLE_ROWS = 30   # rows sent to Claude for the report
 
 if not ANTHROPIC_API_KEY or not CLAUDE_MODEL:
-    st.error("Claude API configuration missing in .env")
+    st.error("Claude API configuration missing in .env (ANTHROPIC_API_KEY, CLAUDE_MODEL)")
     st.stop()
 
 if not all([DB_SERVER, DB_NAME, DB_USER, DB_PASSWORD]):
-    st.error("Database configuration missing in .env")
+    st.error("Database configuration missing in .env (DB_SERVER, DB_NAME, DB_USER, DB_PASSWORD)")
     st.stop()
 
 
 # =========================================================
-# 2. DATABASE CONNECTION
+# 2. CONNECTIONS (created once, reused on every rerun)
 # =========================================================
 
-connection_url = URL.create(
-    "mssql+pyodbc",
-    username=DB_USER,
-    password=DB_PASSWORD,
-    host=DB_SERVER,
-    database=DB_NAME,
-    query={
-        "driver": DB_DRIVER,
-        "TrustServerCertificate": "yes"
-    }
-)
-
-engine = create_engine(
-    connection_url,
-    pool_pre_ping=True,
-    connect_args={
-        "timeout": 10
-    }
-)
-
-
-# =========================================================
-# 3. CLAUDE API CONNECTION
-# =========================================================
-
-client = Anthropic(
-    api_key=ANTHROPIC_API_KEY
-)
+@st.cache_resource
+def get_engine():
+    connection_url = URL.create(
+        "mssql+pyodbc",
+        username=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_SERVER,
+        database=DB_NAME,
+        query={
+            "driver": DB_DRIVER,
+            "TrustServerCertificate": "yes",
+        },
+    )
+    return create_engine(
+        connection_url,
+        pool_pre_ping=True,
+        connect_args={"timeout": 10},
+    )
 
 
-# =========================================================
-# 4. DATABASE CONNECTION TEST
-# =========================================================
-
-import os
-import urllib.parse
-
-import streamlit as st
-
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
+@st.cache_resource
+def get_claude_client():
+    return Anthropic(api_key=ANTHROPIC_API_KEY)
 
 
-def get_db_engine():
-
-    try:
-        server = os.getenv("DB_SERVER")
-        database = os.getenv("DB_NAME")
-        username = os.getenv("DB_USER")
-        password = os.getenv("DB_PASSWORD")
-        driver = os.getenv(
-            "DB_DRIVER",
-            "ODBC Driver 17 for SQL Server"
-        )
-
-        connection_string = (
-            f"DRIVER={{{driver}}};"
-            f"SERVER={server};"
-            f"DATABASE={database};"
-            f"UID={username};"
-            f"PWD={password};"
-            "Encrypt=yes;"
-            "TrustServerCertificate=yes;"
-        )
-
-        encoded_connection = urllib.parse.quote_plus(
-            connection_string
-        )
-
-        connection_url = URL.create(
-                    "mssql+pyodbc",
-                    username=DB_USER,
-                    password=DB_PASSWORD,
-                    host=DB_SERVER,
-                    database=DB_NAME,
-                    query={
-                        "driver": DB_DRIVER,
-                        "TrustServerCertificate": "yes"
-                    }
-                )
-
-        engine = create_engine(
-            connection_url,
-            pool_pre_ping=True
-        )
-
-        # Connection test
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-
-        return engine
-
-    except Exception as e:
-
-        st.error(f"Database connection failed: {e}")
-
-        raise
+engine = get_engine()
+client = get_claude_client()
 
 
 def test_database_connection():
-
     with engine.connect() as conn:
-
-        result = conn.execute(
-            text("SELECT DB_NAME() AS database_name")
-        )
-
-        return result.scalar()
+        return conn.execute(text("SELECT DB_NAME() AS database_name")).scalar()
 
 
 # =========================================================
-# 5. DATABASE SCHEMA READER
+# 3. DATABASE SCHEMA + RELATIONSHIPS
 # =========================================================
 
-@st.cache_data(ttl=300)
-
-# def get_database_schema():    
-
-#     query = """
-#     SELECT
-#         TABLE_SCHEMA,
-#         TABLE_NAME,
-#         COLUMN_NAME,
-#         DATA_TYPE,
-#         IS_NULLABLE
-#     FROM INFORMATION_SCHEMA.COLUMNS
-#     ORDER BY
-#         TABLE_SCHEMA,
-#         TABLE_NAME,
-#         ORDINAL_POSITION
-#     """
-
-#     with engine.connect() as conn:
-
-#         df = pd.read_sql_query(
-#             query,
-#             conn
-#         )
-
-#     schema = {}
-
-#     for _, row in df.iterrows():
-
-#         table_name = (
-#             f"{row['TABLE_SCHEMA']}."
-#             f"{row['TABLE_NAME']}"
-#         )
-
-#         if table_name not in schema:
-#             schema[table_name] = []
-
-#         schema[table_name].append({
-#             "column": row["COLUMN_NAME"],
-#             "type": row["DATA_TYPE"],
-#             "nullable": row["IS_NULLABLE"]
-#         })
-
-#     return schema
-
-
-# if not schema:
-#         raise ValueError(
-#             "Database schema is empty. "
-#             "Please check database connection and permissions."
-#         )
-
-#     if "dbo.AspNetRoles" not in schema:
-#         print("AspNetRoles table not found in schema.")
-
-#     schema = get_database_schema()
-
-#     raw_response = ask_claude_to_generate_sql(
-#         question,
-#         schema
-#     )
-
+@st.cache_data(ttl=300, show_spinner=False)
 def get_database_schema():
-
-    engine = get_db_engine()
-
-    schema_info = {}
-
     query = """
     SELECT
-        TABLE_SCHEMA,
-        TABLE_NAME,
-        COLUMN_NAME,
-        DATA_TYPE,
-        IS_NULLABLE,
-        ORDINAL_POSITION
+        TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+        DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION
     FROM INFORMATION_SCHEMA.COLUMNS
-    ORDER BY
-        TABLE_SCHEMA,
-        TABLE_NAME,
-        ORDINAL_POSITION;
+    ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION;
     """
-
-    with engine.connect() as connection:
-
-        result = connection.execute(
-            text(query)
-        )
-
-        rows = result.fetchall()
-
-        for row in rows:
-
+    schema_info = {}
+    with engine.connect() as conn:
+        for row in conn.execute(text(query)).fetchall():
             table_name = f"{row.TABLE_SCHEMA}.{row.TABLE_NAME}"
-
-            if table_name not in schema_info:
-                schema_info[table_name] = []
-
-            schema_info[table_name].append({
-
+            schema_info.setdefault(table_name, []).append({
                 "column": row.COLUMN_NAME,
-
                 "data_type": row.DATA_TYPE,
-
                 "nullable": row.IS_NULLABLE,
-
-                "position": row.ORDINAL_POSITION
-
+                "position": row.ORDINAL_POSITION,
             })
-
     return schema_info
 
-    
 
+@st.cache_data(ttl=300, show_spinner=False)
+def get_database_relationships():
+    pk_query = """
+    SELECT s.name AS schema_name, t.name AS table_name,
+           c.name AS column_name, ic.key_ordinal
+    FROM sys.key_constraints kc
+    INNER JOIN sys.tables t   ON kc.parent_object_id = t.object_id
+    INNER JOIN sys.schemas s  ON t.schema_id = s.schema_id
+    INNER JOIN sys.index_columns ic
+        ON kc.parent_object_id = ic.object_id
+       AND kc.unique_index_id = ic.index_id
+    INNER JOIN sys.columns c
+        ON ic.object_id = c.object_id
+       AND ic.column_id = c.column_id
+    WHERE kc.type = 'PK'
+    ORDER BY s.name, t.name, ic.key_ordinal;
+    """
+
+    fk_query = """
+    SELECT
+        ps.name AS parent_schema, pt.name AS parent_table, pc.name AS parent_column,
+        rs.name AS referenced_schema, rt.name AS referenced_table, rc.name AS referenced_column,
+        fk.name AS foreign_key_name
+    FROM sys.foreign_keys fk
+    INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+    INNER JOIN sys.tables pt  ON fkc.parent_object_id = pt.object_id
+    INNER JOIN sys.schemas ps ON pt.schema_id = ps.schema_id
+    INNER JOIN sys.columns pc
+        ON fkc.parent_object_id = pc.object_id
+       AND fkc.parent_column_id = pc.column_id
+    INNER JOIN sys.tables rt  ON fkc.referenced_object_id = rt.object_id
+    INNER JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
+    INNER JOIN sys.columns rc
+        ON fkc.referenced_object_id = rc.object_id
+       AND fkc.referenced_column_id = rc.column_id
+    ORDER BY pt.name, fk.name, fkc.constraint_column_id;
+    """
+
+    relationships = {"primary_keys": {}, "foreign_keys": []}
+
+    with engine.connect() as conn:
+        for row in conn.execute(text(pk_query)).fetchall():
+            table_name = f"{row.schema_name}.{row.table_name}"
+            relationships["primary_keys"].setdefault(table_name, []).append(row.column_name)
+
+        for row in conn.execute(text(fk_query)).fetchall():
+            relationships["foreign_keys"].append({
+                "foreign_key_name": row.foreign_key_name,
+                "from_table": f"{row.parent_schema}.{row.parent_table}",
+                "from_column": row.parent_column,
+                "to_table": f"{row.referenced_schema}.{row.referenced_table}",
+                "to_column": row.referenced_column,
+            })
+
+    return relationships
+
+
+# =========================================================
+# 4. BUSINESS KNOWLEDGE LAYER
+# =========================================================
+
+# Key = table name WITHOUT schema (e.g. "Customers" for dbo.Customers)
+BUSINESS_DESCRIPTIONS = {
+    # Identity Module
+    "Users": "Stores registered ERP system users, including their login and account information.",
+    "Roles": "Stores all roles created in the ERP system.",
+    "UserRoles": "Maps users to their assigned roles using UserId and RoleId.",
+    "RoleClaims": "Stores claims and permissions associated with system roles.",
+    "UserClaims": "Stores claims assigned to individual users.",
+    "AspNetUsers": "Stores registered system users and their account information.",
+    "AspNetRoles": "Stores all roles created in the ERP system.",
+    "AspNetUserRoles": "Maps users to their assigned roles.",
+    "AspNetUserClaims": "Stores individual claims assigned to users.",
+    "AspNetRoleClaims": "Stores permissions or claims assigned to roles.",
+    # HRM Module
+    "Employees": "Stores employee information and employment details.",
+    # CRM Module
+    "Customers": "Stores customer information.",
+    "Suppliers": "Stores supplier information.",
+    # Sales Module
+    "SalesInvoices": "Stores sales invoices issued to customers.",
+    # Purchase Module
+    "PurchaseOrders": "Stores purchase orders created for suppliers.",
+}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_database_knowledge():
+    schema = get_database_schema()
+    relationships = get_database_relationships()
+
+    knowledge = {"tables": {}, "relationships": relationships["foreign_keys"]}
+
+    for full_table_name, columns in schema.items():
+        schema_name, _, table_name = full_table_name.partition(".")
+        knowledge["tables"][full_table_name] = {
+            "schema_name": schema_name,
+            "table_name": table_name,
+            "description": BUSINESS_DESCRIPTIONS.get(
+                table_name, "Business description not yet defined."
+            ),
+            "columns": [
+                {"column": c["column"], "data_type": c["data_type"], "nullable": c["nullable"]}
+                for c in columns
+            ],
+            "primary_keys": relationships["primary_keys"].get(full_table_name, []),
+        }
+
+    return knowledge
+
+
+# =========================================================
+# 5. SMART TABLE SELECTION
+# =========================================================
+
+STOP_WORDS = {
+    "show", "all", "the", "how", "many", "what", "is", "are", "of", "for",
+    "me", "give", "list", "please", "total", "find", "get", "and", "with",
+    "by", "in", "on", "to", "from", "which", "who", "a", "an", "this",
+    "that", "last", "top", "each", "per", "do", "does", "have", "has",
+}
+
+SYNONYMS = {
+    "vendor": ["supplier"], "vendors": ["supplier"],
+    "supplier": ["supplier"], "suppliers": ["supplier"],
+    "employee": ["employee", "staff"], "employees": ["employee", "staff"],
+    "staff": ["employee"],
+    "customer": ["customer", "client"], "customers": ["customer", "client"],
+    "client": ["customer"], "clients": ["customer"],
+    "purchase": ["purchase", "purchaseorder"], "purchases": ["purchase"],
+    "sales": ["sale", "invoice", "order"], "sale": ["sale", "invoice"],
+    "revenue": ["sale", "invoice", "amount"],
+    "invoice": ["invoice"], "invoices": ["invoice"],
+    "product": ["product", "item"], "products": ["product", "item"],
+    "stock": ["inventory", "product", "warehouse"],
+    "payment": ["payment", "receipt"], "payments": ["payment", "receipt"],
+    "role": ["role", "permission"], "roles": ["role", "permission"],
+    "user": ["user", "account"], "users": ["user", "account"],
+    "company": ["company", "organization"], "companies": ["company", "organization"],
+    "attendance": ["attendance", "leave", "employee"],
+    "accounting": ["account", "journal", "ledger"],
+}
+
+
+def select_relevant_tables(question, knowledge, max_tables=8, max_total=15):
+    words = set(re.findall(r"[a-zA-Z0-9_]+", question.lower())) - STOP_WORDS
+    words = {w for w in words if len(w) >= 3}
+
+    search_words = set(words)
+    for word in words:
+        search_words.update(SYNONYMS.get(word, []))
+        if word.endswith("s") and len(word) > 3:
+            search_words.add(word[:-1])   # crude singular: "orders" -> "order"
+
+    table_scores = {}
+    for full_table_name, info in knowledge["tables"].items():
+        table_name = info["table_name"].lower()
+        description = info["description"].lower()
+        column_names = [c["column"].lower() for c in info["columns"]]
+
+        score = 0
+        for word in search_words:
+            if word in table_name:
+                score += 5
+            if word in description:
+                score += 2
+            if any(word in col for col in column_names):
+                score += 1
+
+        if score > 0:
+            table_scores[full_table_name] = score
+
+    ranked = sorted(table_scores.items(), key=lambda item: item[1], reverse=True)
+    selected = [name for name, _ in ranked[:max_tables]]
+    core = set(selected)
+
+    # Add directly related tables (FK neighbours) of the top tables, capped
+    for rel in knowledge["relationships"]:
+        if len(selected) >= max_total:
+            break
+        if rel["from_table"] in core and rel["to_table"] not in selected:
+            selected.append(rel["to_table"])
+        elif rel["to_table"] in core and rel["from_table"] not in selected:
+            selected.append(rel["from_table"])
+
+    selected = [t for t in selected if t in knowledge["tables"]]
+    selected_set = set(selected)
+
+    return {
+        "tables": {name: knowledge["tables"][name] for name in selected},
+        "relationships": [
+            rel for rel in knowledge["relationships"]
+            if rel["from_table"] in selected_set and rel["to_table"] in selected_set
+        ],
+    }
+
+
+def compact_table_catalog(knowledge):
+    """Fallback when keyword matching finds nothing (e.g. question in Bangla):
+    send just table + column names so Claude can still pick the right tables."""
+    return {
+        "tables": {
+            name: {
+                "description": info["description"],
+                "columns": [c["column"] for c in info["columns"]],
+            }
+            for name, info in knowledge["tables"].items()
+        },
+        "relationships": [
+            f'{r["from_table"]}.{r["from_column"]} -> {r["to_table"]}.{r["to_column"]}'
+            for r in knowledge["relationships"]
+        ],
+    }
 
 
 # =========================================================
 # 6. GENERATE SQL USING CLAUDE
 # =========================================================
 
+SQL_SYSTEM_PROMPT = """
+You are an expert ERP Database Analyst for Microsoft SQL Server.
 
-def ask_claude_to_generate_sql(
-    user_question,
-    database_schema
-):
+Convert business questions into a single SQL Server (T-SQL) SELECT query.
 
-    system_prompt = """
-    You are an expert ERP Database Analyst.
+Rules:
+1. Only generate one SELECT query (CTEs with WITH are allowed).
+2. Never generate INSERT, UPDATE, DELETE, DROP, ALTER, EXEC, SELECT INTO or other write operations.
+3. Use only the supplied tables and columns. Never assume a column exists.
+4. Use the supplied foreign key relationships for JOINs.
+5. Always use schema-qualified table names, e.g. dbo.Customers, wrapped in [] when needed.
+6. Use TOP (n) instead of LIMIT. Give readable column aliases.
+7. The user may write in English or Bangla; understand both.
+8. If the supplied schema does not contain enough information,
+   return an empty "sql" string and explain why in "explanation".
+9. Return ONLY valid JSON, no markdown, in exactly this format:
 
-    Convert business questions into SQL Server SELECT queries.
+{"sql": "SELECT ...", "explanation": "short explanation"}
+"""
 
-    Rules:
-    1. Only generate SELECT queries.
-    2. Never generate INSERT, UPDATE or DELETE.
-    3. Use only supplied tables and columns.
-    4. Use correct JOIN relationships.
-    5. Use SQL Server T-SQL syntax.
-    6. Never assume a column exists.
-    7. Return valid JSON only.
 
-    Response format:
+def ask_claude_to_generate_sql(user_question, selected_knowledge, history=None):
+    schema_json = json.dumps(selected_knowledge, indent=1, ensure_ascii=False)
 
-    {
-        "sql": "SELECT ...",
-        "explanation": "Explanation"
-    }
-    """
+    history_text = ""
+    if history:
+        history_text = "PREVIOUS QUESTIONS AND SQL (for follow-up context):\n" + "\n".join(
+            f"- Q: {h['question']}\n  SQL: {h['sql']}" for h in history
+        ) + "\n\n"
 
     message = client.messages.create(
-    model=CLAUDE_MODEL,
-    max_tokens=2000,
-
-    system=system_prompt,
-
-    messages=[
-        {
+        model=CLAUDE_MODEL,
+        max_tokens=2000,
+        system=SQL_SYSTEM_PROMPT,
+        messages=[{
             "role": "user",
             "content": [
                 {
                     "type": "text",
-                    "text": (
-                        "DATABASE SCHEMA:\n"
-                        + json.dumps(
-                            database_schema,
-                            indent=2,
-                            sort_keys=True
-                        )
-                    ),
-                    "cache_control": {
-                        "type": "ephemeral"
-                    }
+                    "text": "DATABASE SCHEMA:\n" + schema_json,
+                    "cache_control": {"type": "ephemeral"},
                 },
                 {
                     "type": "text",
-                    "text": (
-                        "USER QUESTION:\n"
-                        + user_question
-                    )
-                }
-            ]
-        }
-    ]
-)
+                    "text": history_text + "USER QUESTION:\n" + user_question,
+                },
+            ],
+        }],
+    )
 
-    # Extract TextBlock
-    response_text = ""
-
-    for block in message.content:
-        if block.type == "text":
-            response_text += block.text
-
-    return response_text
+    return "".join(block.text for block in message.content if block.type == "text")
 
 
 # =========================================================
@@ -358,139 +398,114 @@ def ask_claude_to_generate_sql(
 # =========================================================
 
 def parse_claude_response(response):
-
     response = response.strip()
+    response = re.sub(r"^```(?:json)?\s*", "", response)
+    response = re.sub(r"\s*```$", "", response)
 
-    # Remove Markdown code fences if present
-    response = re.sub(
-        r"^```(?:json)?\s*",
-        "",
-        response
-    )
-
-    response = re.sub(
-        r"\s*```$",
-        "",
-        response
-    )
-
-    return json.loads(response)
+    try:
+        return json.loads(response)
+    except json.JSONDecodeError:
+        # Claude sometimes adds text around the JSON; take the outermost {...}
+        match = re.search(r"\{.*\}", response, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise ValueError(f"Claude did not return valid JSON:\n{response[:500]}")
 
 
 # =========================================================
 # 8. SQL VALIDATOR
 # =========================================================
 
-def validate_sql(sql, database_schema):
+BLOCKED_KEYWORDS = [
+    "OPENROWSET", "OPENDATASOURCE", "OPENQUERY", "OPENXML",
+    "XP_CMDSHELL", "SP_EXECUTESQL", "XP_", "SP_CONFIGURE",
+]
 
+
+def _cap_row_limit(parsed):
+    """Cap returned rows at MAX_ROWS without raising an existing smaller TOP."""
+    limit = parsed.args.get("limit")
+    fetch = parsed.args.get("fetch") or (limit if isinstance(limit, exp.Fetch) else None)
+
+    if isinstance(fetch, exp.Fetch):
+        count = fetch.args.get("count")
+        if isinstance(count, exp.Literal) and int(count.this) > MAX_ROWS:
+            fetch.set("count", exp.Literal.number(MAX_ROWS))
+        return parsed
+
+    if parsed.args.get("offset") is not None:
+        return parsed  # OFFSET without FETCH: leave it alone
+
+    if isinstance(limit, exp.Limit):
+        value = limit.expression
+        if isinstance(value, exp.Literal) and not value.is_string and int(value.this) > MAX_ROWS:
+            return parsed.limit(MAX_ROWS)
+        return parsed  # already limited (TOP 10, TOP (@x) ...)
+
+    return parsed.limit(MAX_ROWS)
+
+
+def validate_sql(sql, allowed_tables):
+    """allowed_tables: set of lower-case 'schema.table' names from the FULL schema."""
     try:
-
-        sql = sql.strip()
-
+        sql = (sql or "").strip().rstrip(";")
         if not sql:
             return False, "Empty SQL query"
 
-        # Only one statement is allowed
-        statements = sqlglot.parse(
-            sql,
-            read="tsql"
-        )
-
-        if len(statements) != 1:
-            return False, "Multiple SQL statements are not allowed"
-
-        parsed = statements[0]
-
-        if parsed is None:
-            return False, "Invalid SQL query"
-
-        # Only SELECT is allowed
-        if not isinstance(parsed, exp.Select):
-            return False, "Only SELECT queries are allowed"
-
-        # Block SELECT INTO
-        if parsed.find(exp.Into):
-            return False, "SELECT INTO is not allowed"
-
-        # Block restricted SQL operations
-        blocked_keywords = [
-            "OPENROWSET",
-            "OPENDATASOURCE",
-            "OPENQUERY",
-            "XP_CMDSHELL"
-        ]
-
         upper_sql = sql.upper()
-
-        for keyword in blocked_keywords:
-
+        for keyword in BLOCKED_KEYWORDS:
             if keyword in upper_sql:
                 return False, f"Restricted operation: {keyword}"
 
-        # Build allowed table list
-        allowed_tables = {
-            table.lower()
-            for table in database_schema.keys()
-        }
+        statements = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
+        if len(statements) != 1:
+            return False, "Exactly one SQL statement is allowed"
 
-        # Validate every referenced table
+        parsed = statements[0]
+
+        if not isinstance(parsed, exp.Select):
+            return False, "Only SELECT queries are allowed"
+
+        if parsed.args.get("into") is not None or parsed.find(exp.Into):
+            return False, "SELECT INTO is not allowed"
+
+        for node_type in (exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Create, exp.Command):
+            if parsed.find(node_type):
+                return False, "Write / DDL operations are not allowed"
+
+        cte_names = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
+
         for table in parsed.find_all(exp.Table):
-
             table_name = table.name.lower()
-            schema_name = (table.db or "dbo").lower()
+            if not table_name:
+                continue
+            if not table.db and table_name in cte_names:
+                continue
+            if table.catalog and table.catalog.lower() != DB_NAME.lower():
+                return False, f"Cross-database queries are not allowed: {table.sql(dialect='tsql')}"
 
-            full_name = f"{schema_name}.{table_name}"
-
+            full_name = f"{(table.db or 'dbo').lower()}.{table_name}"
             if full_name not in allowed_tables:
-                return False, (
-                    f"Table not found in database schema: "
-                    f"{full_name}"
-                )
+                return False, f"Table not found in database schema: {full_name}"
 
-        # Limit maximum returned rows
-        parsed = parsed.limit(200)
-
-        safe_sql = parsed.sql(
-            dialect="tsql"
-        )
-
-        return True, safe_sql
+        parsed = _cap_row_limit(parsed)
+        return True, parsed.sql(dialect="tsql", pretty=True)
 
     except Exception as error:
-
-        return False, str(error)
+        return False, f"SQL validation error: {error}"
 
 
 # =========================================================
-# 9. EXECUTE SQL QUERY
+# 9. EXECUTE SQL QUERY (only already-validated SQL)
 # =========================================================
 
 @st.cache_data(ttl=60, show_spinner=False)
-def execute_sql_cached(sql, database_schema_json):
-
-    database_schema = json.loads(
-        database_schema_json
-    )
-
-    valid, result = validate_sql(
-        sql,
-        database_schema
-    )
-
-    if not valid:
-        raise ValueError(result)
-
+def run_query(safe_sql):
     with engine.connect() as conn:
-
-        conn.execute(
-            text("SET LOCK_TIMEOUT 5000")
-        )
-
-        df = pd.read_sql_query(
-            text(result),
-            conn
-        )
-
+        conn.execute(text("SET LOCK_TIMEOUT 5000"))
+        conn.execute(text("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"))
+        df = pd.read_sql_query(text(safe_sql), conn)
+        conn.rollback()  # never commit anything
     return df
 
 
@@ -498,864 +513,257 @@ def execute_sql_cached(sql, database_schema_json):
 # 10. GENERATE BUSINESS REPORT
 # =========================================================
 
-
-def generate_business_report(
-    question,
-    sql,
-    dataframe
-):
-
-    data = dataframe.head(30).to_json(
-        orient="records",
-        date_format="iso"
+def generate_business_report(question, sql, dataframe):
+    data = dataframe.head(REPORT_SAMPLE_ROWS).to_json(
+        orient="records", date_format="iso", force_ascii=False
     )
 
     prompt = f"""
-    You are a professional ERP Business Analyst.
+You are a professional ERP Business Analyst.
 
-    USER QUESTION:
-    {question}
+USER QUESTION:
+{question}
 
-    EXECUTED SQL:
-    {sql}
+EXECUTED SQL:
+{sql}
 
-    QUERY RESULT:
-    {data}
+QUERY RESULT: {len(dataframe)} rows returned (max {MAX_ROWS}).
+First {min(len(dataframe), REPORT_SAMPLE_ROWS)} rows:
+{data}
 
-    Prepare a business report including:
+Prepare a concise business report in Markdown with these sections:
+1. Executive Summary
+2. Important Findings
+3. Business Insights
+4. Recommendations
+5. Data Limitations
 
-    1. Executive Summary
-    2. Important Findings
-    3. Business Insights
-    4. Recommendations
-    5. Data Limitations
-
-    Do not invent numbers.
-    Use only supplied query results.
-    """
+Rules:
+- Do not invent numbers. Use only the supplied query results.
+- If the result is empty, say so clearly and suggest why.
+- Write the report in the same language as the user question (English or Bangla).
+"""
 
     response = client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=2500,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ]
+        messages=[{"role": "user", "content": prompt}],
     )
 
-    # Extract TextBlock from Claude response
-    response_text = ""
-
-    for block in response.content:
-
-        if block.type == "text":
-            response_text += block.text
-
-    if not response_text:
+    report = "".join(block.text for block in response.content if block.type == "text")
+    if not report:
         raise ValueError("Claude returned no report text")
-
-    return response_text
-
+    return report
 
 
 # =========================================================
-# 11. STREAMLIT USER INTERFACE
+# 11. FULL PIPELINE: question -> SQL -> data -> report
 # =========================================================
 
-st.set_page_config(
-    page_title="ERP AI Business Assistant",
-    page_icon="📊",
-    layout="wide"
-)
+def answer_question(question, knowledge, allowed_tables, history):
+    relevant = select_relevant_tables(question, knowledge)
+    if not relevant["tables"]:
+        relevant = compact_table_catalog(knowledge)
+
+    raw_response = ask_claude_to_generate_sql(question, relevant, history)
+    response_json = parse_claude_response(raw_response)
+
+    sql = (response_json.get("sql") or "").strip()
+    explanation = response_json.get("explanation", "")
+
+    if not sql:
+        return {"type": "info", "content": explanation or "Could not generate SQL for this question."}
+
+    valid, result = validate_sql(sql, allowed_tables)
+    if not valid:
+        return {
+            "type": "error",
+            "content": f"Generated SQL was rejected: {result}",
+            "sql": sql,
+        }
+
+    safe_sql = result
+    df = run_query(safe_sql)
+    report = generate_business_report(question, safe_sql, df)
+
+    return {
+        "type": "report",
+        "content": report,
+        "sql": safe_sql,
+        "explanation": explanation,
+        "df": df,
+        "question": question,
+    }
+
+
+# =========================================================
+# 12. RENDER ONE ASSISTANT MESSAGE
+# =========================================================
+
+def render_assistant_message(msg, idx):
+    msg_type = msg.get("type", "text")
+
+    if msg_type == "info":
+        st.warning(msg["content"])
+        return
+
+    if msg_type == "error":
+        st.error(msg["content"])
+        if msg.get("sql"):
+            with st.expander("View Generated SQL"):
+                st.code(msg["sql"], language="sql")
+        return
+
+    if msg_type != "report":
+        st.markdown(msg["content"])
+        return
+
+    df = msg["df"]
+
+    tab_report, tab_data, tab_chart, tab_sql = st.tabs(
+        ["📝 Business Report", "📋 Data", "📈 Chart", "🧾 SQL"]
+    )
+
+    with tab_report:
+        st.markdown(msg["content"])
+
+    with tab_data:
+        st.caption(f"Total Rows: {len(df)}" + (f" (limited to {MAX_ROWS})" if len(df) >= MAX_ROWS else ""))
+        st.dataframe(df, use_container_width=True)
+        st.download_button(
+            "⬇️ Download CSV",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"erp_report_{idx}.csv",
+            mime="text/csv",
+            key=f"csv_{idx}",
+        )
+
+    with tab_chart:
+        numeric_columns = df.select_dtypes(include="number").columns.tolist()
+        if df.empty or len(df.columns) < 2 or not numeric_columns:
+            st.info("Chart needs at least one category column and one numeric column.")
+        else:
+            non_numeric = [c for c in df.columns if c not in numeric_columns]
+            x_options = non_numeric + numeric_columns
+            c1, c2, c3 = st.columns(3)
+            x_column = c1.selectbox("Category (X)", x_options, key=f"chart_x_{idx}")
+            y_column = c2.selectbox("Value (Y)", numeric_columns, key=f"chart_y_{idx}")
+            chart_type = c3.selectbox("Chart type", ["Bar", "Line", "Pie"], key=f"chart_t_{idx}")
+
+            if chart_type == "Bar":
+                fig = px.bar(df, x=x_column, y=y_column)
+            elif chart_type == "Line":
+                fig = px.line(df, x=x_column, y=y_column, markers=True)
+            else:
+                fig = px.pie(df, names=x_column, values=y_column)
+
+            fig.update_layout(title="ERP Business Analysis")
+            st.plotly_chart(fig, use_container_width=True, key=f"chart_{idx}")
+
+    with tab_sql:
+        if msg.get("explanation"):
+            st.caption(msg["explanation"])
+        st.code(msg["sql"], language="sql")
+
+
+# =========================================================
+# 13. HEADER + SIDEBAR
+# =========================================================
 
 st.title("📊 ERP AI Business Assistant")
-
-st.caption(
-    "Ask questions about your ERP business data "
-    "using natural language."
-)
-
-
-# =========================================================
-# 12. SIDEBAR
-# =========================================================
+st.caption("Ask questions about your ERP business data using natural language (English or Bangla).")
 
 st.sidebar.title("ERP AI Settings")
 
 try:
-
     database_name = test_database_connection()
-
-    st.sidebar.success(
-        f"Database Connected: {database_name}"
-    )
-
-    schema = get_database_schema()
-
-    st.sidebar.metric(
-        "Database Tables",
-        len(schema)
-    )
-
-
-    import re
-
-    def select_relevant_tables(question, schema, top_k=10):
-
-        synonyms = {
-            "company": ["companies", "organization", "account"],
-            "companies": ["company", "organization", "account"],
-            "customer": ["customers", "client", "crm"],
-            "sales": ["sale", "invoice", "order", "revenue"],
-            "purchase": ["purchases", "supplier", "vendor"],
-            "supplier": ["suppliers", "vendor", "purchase"],
-            "product": ["products", "item", "inventory"],
-            "stock": ["inventory", "product", "warehouse"],
-            "employee": ["employees", "staff", "hrm"],
-            "attendance": ["employee", "attendance", "leave"],
-            "accounting": ["accounts", "journal", "ledger"],
-            "payment": ["payments", "receipt", "invoice"],
-        }
-
-        words = set(
-            re.findall(r"[a-zA-Z0-9_]+", question.lower())
-        )
-
-        expanded_words = set(words)
-
-        for word in words:
-            expanded_words.update(
-                synonyms.get(word, [])
-            )
-
-        scores = []
-
-        for table_name, columns in schema.items():
-
-            table_words = set(
-                re.findall(
-                    r"[a-zA-Z0-9_]+",
-                    table_name.lower().replace(".", " ")
-                )
-            )
-
-            column_words = set()
-
-            for column in columns:
-                column_words.update(
-                    re.findall(
-                        r"[a-zA-Z0-9_]+",
-                        column["column"].lower()
-                    )
-                )
-
-            table_score = len(
-                expanded_words & table_words
-            ) * 5
-
-            column_score = len(
-                expanded_words & column_words
-            )
-
-            total_score = table_score + column_score
-
-            if total_score > 0:
-                scores.append(
-                    (table_name, total_score)
-                )
-
-        scores.sort(
-            key=lambda item: item[1],
-            reverse=True
-        )
-
-        selected_tables = [
-            table_name
-            for table_name, score in scores[:top_k]
-        ]
-
-        return {
-            table: schema[table]
-            for table in selected_tables
-        }
-
-
-    with st.sidebar.expander("View Database Tables"):
-
-        for table_name in schema.keys():
-            st.write(table_name)
-
+    knowledge = get_database_knowledge()
 except Exception as error:
-
-    st.error(
-        f"Database connection failed: {error}"
-    )
-
+    st.error(f"Database connection failed: {error}")
     st.stop()
+
+allowed_tables = {name.lower() for name in knowledge["tables"].keys()}
+
+st.sidebar.success(f"Database Connected: {database_name}")
+c1, c2 = st.sidebar.columns(2)
+c1.metric("Tables", len(knowledge["tables"]))
+c2.metric("Relationships", len(knowledge["relationships"]))
+
+with st.sidebar.expander("View Database Tables"):
+    for table_name in knowledge["tables"].keys():
+        st.write(table_name)
+
+if st.sidebar.button("🔄 Reload Schema"):
+    get_database_schema.clear()
+    get_database_relationships.clear()
+    get_database_knowledge.clear()
+    st.rerun()
+
+if st.sidebar.button("🗑️ Clear Chat"):
+    st.session_state.messages = []
+    st.rerun()
+
+show_debug = st.sidebar.checkbox("Show debug tools", value=False)
 
 
 # =========================================================
-# 13. CHAT INTERFACE
+# 14. DEBUG TOOLS (optional, hidden by default)
+# =========================================================
+
+if show_debug:
+    with st.expander("🔧 Debug: Table Selection", expanded=True):
+        test_question = st.text_input(
+            "Test question:", value="Show all suppliers", key="debug_question"
+        )
+        if st.button("Debug Table Selection"):
+            selected = select_relevant_tables(test_question, knowledge)
+            st.write("Selected Tables:", list(selected["tables"].keys()))
+            st.write("Selected Relationships:", len(selected["relationships"]))
+            st.json(selected, expanded=False)
+
+        st.write(
+            "Knowledge Size:",
+            len(json.dumps(knowledge, ensure_ascii=False)),
+            "characters",
+        )
+
+
+# =========================================================
+# 15. CHAT INTERFACE
 # =========================================================
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-
-# Display previous messages
-for message in st.session_state.messages:
-
+# Show the whole conversation (charts stay interactive on every rerun)
+for idx, message in enumerate(st.session_state.messages):
     with st.chat_message(message["role"]):
+        if message["role"] == "user":
+            st.markdown(message["content"])
+        else:
+            render_assistant_message(message, idx)
 
-        st.markdown(message["content"])
-
-
-# User question
-question = st.chat_input(
-    "Ask your ERP business question..."
-)
-
+question = st.chat_input("Ask your ERP business question...")
 
 if question:
-
-    st.session_state.messages.append({
-        "role": "user",
-        "content": question
-    })
+    st.session_state.messages.append({"role": "user", "content": question})
 
     with st.chat_message("user"):
         st.markdown(question)
 
+    # Last 3 successful queries give context for follow-up questions
+    history = [
+        {"question": m["question"], "sql": m["sql"]}
+        for m in st.session_state.messages
+        if m["role"] == "assistant" and m.get("type") == "report"
+    ][-3:]
+
     with st.chat_message("assistant"):
+        with st.spinner("Generating SQL, running query and preparing report..."):
+            try:
+                result = answer_question(question, knowledge, allowed_tables, history)
+            except Exception as error:
+                result = {"type": "error", "content": f"Unable to generate report: {error}"}
 
-        try:
-
-            # STEP 1: Generate SQL
-            with st.spinner("Claude is generating SQL..."):
-
-                # Select relevant tables
-                relevant_schema = select_relevant_tables(
-                    question,
-                    schema,
-                    top_k=10
-                )
-
-                # Send only relevant schema to Claude
-                raw_response = ask_claude_to_generate_sql(
-                    question,
-                    relevant_schema
-                )
-
-                response_json = parse_claude_response(
-                    raw_response
-                )
-
-                sql = response_json.get("sql", "")
-
-                explanation = response_json.get(
-                    "explanation",
-                    ""
-                )
-
-            if not sql:
-
-                st.warning(explanation)
-
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": explanation
-                })
-
-            else:
-
-                # STEP 2: Validate and execute SQL
-                with st.spinner("Executing SQL query..."):
-
-                    df = execute_sql_cached(
-                        sql,
-                        json.dumps(relevant_schema, sort_keys=True)
-                    )
-
-                    safe_sql = validate_sql(
-                        sql,
-                        relevant_schema
-                    )[1]
-
-                # STEP 3: Generate report
-                with st.spinner("Generating business report..."):
-
-                    report = generate_business_report(
-                        question,
-                        safe_sql,
-                        df
-                    )
-
-                # STEP 4: Display report
-                st.subheader("Business Report")
-
-                st.markdown(report)
-
-                # STEP 5: Display data
-                st.subheader("Database Results")
-
-                st.caption(
-                    f"Total Rows: {len(df)}"
-                )
-
-                st.dataframe(
-                    df,
-                    use_container_width=True
-                )
-
-                # STEP 6: Display SQL
-                with st.expander("View Generated SQL"):
-
-                    st.code(
-                        safe_sql,
-                        language="sql"
-                    )
-
-                # STEP 7: Generate chart
-                numeric_columns = (
-                    df.select_dtypes(
-                        include="number"
-                    ).columns.tolist()
-                )
-
-                if len(df.columns) >= 2 and numeric_columns:
-
-                    st.subheader("Data Visualization")
-
-                    x_column = st.selectbox(
-                        "Select Category",
-                        df.columns.tolist(),
-                        key="chart_x"
-                    )
-
-                    y_column = st.selectbox(
-                        "Select Numeric Value",
-                        numeric_columns,
-                        key="chart_y"
-                    )
-
-                    fig = px.bar(
-                        df,
-                        x=x_column,
-                        y=y_column,
-                        title="ERP Business Analysis"
-                    )
-
-                    st.plotly_chart(
-                        fig,
-                        use_container_width=True
-                    )
-
-                # Save assistant response
-                assistant_response = (
-                    report
-                    + "\n\n### Database Results\n"
-                    + f"Total Rows: {len(df)}"
-                    + "\n\nSQL Query:\n```sql\n"
-                    + safe_sql
-                    + "\n```"
-                )
-
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": assistant_response
-                })
-
-        except Exception as error:
-
-            error_message = str(error)
-
-            st.error(
-                f"Unable to generate report: {error_message}"
-            )
-        relevant_schema = select_relevant_tables(
-            question,
-            schema,
-            top_k=10
-        )
-
-        raw_response = ask_claude_to_generate_sql(
-            question,
-            relevant_schema
-        )
-
-# =========================================================
-# 14. CLEAR CHAT
-# =========================================================
-
-if st.sidebar.button("Clear Chat"):
-
-    st.session_state.messages = []
-
+    st.session_state.messages.append({"role": "assistant", **result})
     st.rerun()
-#=============================================================
-# 15. Relevent table select 
-#=============================================================
-
-import re
-
-def select_relevant_tables(question, schema, top_k=10):
-
-    # Business vocabulary and synonyms
-    synonyms = {
-        "company": ["companies", "organization", "account"],
-        "companies": ["company", "organization", "account"],
-        "customer": ["customers", "client", "crm"],
-        "sales": ["sale", "invoice", "order", "revenue"],
-        "purchase": ["purchases", "supplier", "vendor"],
-        "supplier": ["suppliers", "vendor", "purchase"],
-        "product": ["products", "item", "inventory"],
-        "stock": ["inventory", "product", "warehouse"],
-        "employee": ["employees", "staff", "hrm"],
-        "attendance": ["employee", "attendance", "leave"],
-        "accounting": ["accounts", "journal", "ledger"],
-        "payment": ["payments", "receipt", "invoice"],
-    }
-
-    words = set(re.findall(r"[a-zA-Z0-9_]+", question.lower()))
-
-    expanded_words = set(words)
-
-    for word in words:
-        expanded_words.update(synonyms.get(word, []))
-
-    scores = []
-
-    for table_name, columns in schema.items():
-
-        table_words = set(
-            re.findall(
-                r"[a-zA-Z0-9_]+",
-                table_name.lower().replace(".", " ")
-            )
-        )
-
-        column_words = set()
-
-        for column in columns:
-            column_words.update(
-                re.findall(
-                    r"[a-zA-Z0-9_]+",
-                    column["column"].lower()
-                )
-            )
-
-        table_score = len(expanded_words & table_words) * 5
-        column_score = len(expanded_words & column_words)
-
-        total_score = table_score + column_score
-
-        if total_score > 0:
-            scores.append(
-                (table_name, total_score)
-            )
-
-    scores.sort(
-        key=lambda item: item[1],
-        reverse=True
-    )
-
-    selected_tables = [
-        table_name
-        for table_name, score in scores[:top_k]
-    ]
-
-    return {
-        table: schema[table]
-        for table in selected_tables
-    }
-
-#===============================================
-# Database Relationship
-#=================================================
-
-def get_database_relationships():
-    engine = get_db_engine()
-    relationships = {
-        "primary_keys": {},
-        "foreign_keys": []
-    }
-
-    # ---------------------------------
-    # 1. Get Primary Keys
-    # ---------------------------------
-
-    pk_query = """
-    SELECT
-        s.name AS schema_name,
-        t.name AS table_name,
-        c.name AS column_name,
-        ic.key_ordinal
-    FROM sys.key_constraints kc
-
-    INNER JOIN sys.tables t
-        ON kc.parent_object_id = t.object_id
-
-    INNER JOIN sys.schemas s
-        ON t.schema_id = s.schema_id
-
-    INNER JOIN sys.index_columns ic
-        ON kc.parent_object_id = ic.object_id
-        AND kc.unique_index_id = ic.index_id
-
-    INNER JOIN sys.columns c
-        ON ic.object_id = c.object_id
-        AND ic.column_id = c.column_id
-
-    WHERE kc.type = 'PK'
-
-    ORDER BY
-        s.name,
-        t.name,
-        ic.key_ordinal;
-    """
-
-    # ---------------------------------
-    # 2. Get Foreign Keys
-    # ---------------------------------
-
-    fk_query = """
-    SELECT
-        ps.name AS parent_schema,
-        pt.name AS parent_table,
-        pc.name AS parent_column,
-
-        rs.name AS referenced_schema,
-        rt.name AS referenced_table,
-        rc.name AS referenced_column,
-
-        fk.name AS foreign_key_name
-
-    FROM sys.foreign_keys fk
-
-    INNER JOIN sys.foreign_key_columns fkc
-        ON fk.object_id = fkc.constraint_object_id
-
-    INNER JOIN sys.tables pt
-        ON fkc.parent_object_id = pt.object_id
-
-    INNER JOIN sys.schemas ps
-        ON pt.schema_id = ps.schema_id
-
-    INNER JOIN sys.columns pc
-        ON fkc.parent_object_id = pc.object_id
-        AND fkc.parent_column_id = pc.column_id
-
-    INNER JOIN sys.tables rt
-        ON fkc.referenced_object_id = rt.object_id
-
-    INNER JOIN sys.schemas rs
-        ON rt.schema_id = rs.schema_id
-
-    INNER JOIN sys.columns rc
-        ON fkc.referenced_object_id = rc.object_id
-        AND fkc.referenced_column_id = rc.column_id
-
-    ORDER BY
-        pt.name,
-        fk.name,
-        fkc.constraint_column_id;
-    """
-
-    with engine.connect() as connection:
-
-        # Read Primary Keys
-        pk_result = connection.execute(text(pk_query))
-
-        for row in pk_result.fetchall():
-
-            table_name = (
-                f"{row.schema_name}.{row.table_name}"
-            )
-
-            if table_name not in relationships["primary_keys"]:
-                relationships["primary_keys"][table_name] = []
-
-            relationships["primary_keys"][table_name].append(
-                row.column_name
-            )
-
-        # Read Foreign Keys
-        fk_result = connection.execute(text(fk_query))
-
-        for row in fk_result.fetchall():
-
-            relationships["foreign_keys"].append({
-
-                "foreign_key_name": row.foreign_key_name,
-
-                "from_table": (
-                    f"{row.parent_schema}.{row.parent_table}"
-                ),
-
-                "from_column": row.parent_column,
-
-                "to_table": (
-                    f"{row.referenced_schema}.{row.referenced_table}"
-                ),
-
-                "to_column": row.referenced_column
-
-            })
-
-    return relationships
-
-
-
-#============================================
-#Schema Test
-#============================================
-schema = get_database_schema()
-
-relationships = get_database_relationships()
-
-st.subheader("Database Relationship Test")
-
-st.write("Total Tables:", len(schema))
-
-st.write(
-    "Tables with Primary Keys:",
-    len(relationships["primary_keys"])
-)
-
-st.write(
-    "Total Primary Key Columns:",
-    sum(
-        len(columns)
-        for columns in relationships["primary_keys"].values()
-    )
-)
-
-st.write(
-    "Total Foreign Key Relationships:",
-    len(relationships["foreign_keys"])
-)
-
-st.subheader("Primary Keys")
-st.json(relationships["primary_keys"])
-
-st.subheader("Foreign Keys")
-st.json(relationships["foreign_keys"])
-
-#=============================================================================
-#======Business Description Dictionary======================================
-#==============================================
-def get_business_descriptions():
-
-    return {
-
-        "AspNetUsers":
-            "Stores registered system users and their account information.",
-
-        "AspNetRoles":
-            "Stores all roles created in the ERP system.",
-
-        "AspNetUserRoles":
-            "Maps users to their assigned roles.",
-
-        "AspNetUserClaims":
-            "Stores individual claims assigned to users.",
-
-        "AspNetRoleClaims":
-            "Stores permissions or claims assigned to roles.",
-
-        "Employees":
-            "Stores employee information and employment details.",
-
-        "Customers":
-            "Stores customer information.",
-
-        "Suppliers":
-            "Stores supplier information.",
-
-        "SalesInvoices":
-            "Stores sales invoices issued to customers.",
-
-        "PurchaseOrders":
-            "Stores purchase orders created for suppliers."
-
-    }
-
-    
-
-#=========================================
-# Business Knowledge Function
-#============================================
-
-def get_database_knowledge(schema, relationships):
-
-    business_descriptions = {
-
-        "AspNetUsers":
-            "Stores registered system users.",
-
-        "AspNetRoles":
-            "Stores all roles created in the ERP system.",
-
-        "AspNetUserRoles":
-            "Maps users to their assigned roles.",
-
-        "AspNetUserClaims":
-            "Stores claims assigned to users.",
-
-        "AspNetRoleClaims":
-            "Stores permissions or claims assigned to roles.",
-
-        "Employees":
-            "Stores employee information and employment details.",
-
-        "Customers":
-            "Stores customer information.",
-
-        "Suppliers":
-            "Stores supplier information.",
-
-        "SalesInvoices":
-            "Stores sales invoices issued to customers.",
-
-        "PurchaseOrders":
-            "Stores purchase orders created for suppliers."
-    }
-
-    knowledge = {
-        "tables": {},
-        "relationships": relationships["foreign_keys"]
-    }
-
-    # Process all database tables
-    for full_table_name, columns in schema.items():
-
-        # Separate schema name and table name
-        parts = full_table_name.split(".", 1)
-
-        schema_name = parts[0]
-
-        table_name = (
-            parts[1] if len(parts) > 1 else parts[0]
-        )
-
-        # Build table knowledge
-        knowledge["tables"][full_table_name] = {
-
-            "schema_name": schema_name,
-
-            "table_name": table_name,
-
-            "description": business_descriptions.get(
-                table_name,
-                "Business description not yet defined."
-            ),
-
-            "columns": columns,
-
-            "primary_keys": relationships[
-                "primary_keys"
-            ].get(full_table_name, [])
-
-        }
-
-    return knowledge
-
-#===========================================
-# Format database knowledge for Claude
-#=============================================
-
-def format_database_knowledge(knowledge):
-
-    return json.dumps(
-        knowledge,
-        indent=2,
-        ensure_ascii=False
-    )
-#===========================================
-# knowledge Layer Test
-#==========================================
-schema = get_database_schema()
-
-relationships = get_database_relationships()
-
-knowledge = get_database_knowledge(
-    schema,
-    relationships
-)
-
-knowledge_text = format_database_knowledge(
-    knowledge
-)
-
-st.subheader("Database Knowledge Layer Test")
-
-st.write(
-    "Total Tables:",
-    len(knowledge["tables"])
-)
-
-st.write(
-    "Total Relationships:",
-    len(knowledge["relationships"])
-)
-
-st.write(
-    "Knowledge Size:",
-    len(knowledge_text),
-    "characters"
-)
-
-# st.subheader("Role Table Knowledge")
-
-# st.json(
-#     knowledge["tables"].get(
-#         "dbo.AspNetRoles",
-#         "AspNetRoles not found"
-#     )
-# )
-st.subheader("Role Table Discovery")
-
-role_tables = {}
-
-for full_table_name, table_info in knowledge["tables"].items():
-
-    table_name = table_info["table_name"]
-
-    if "role" in table_name.lower():
-
-        role_tables[full_table_name] = table_info
-
-if role_tables:
-
-    for full_name, info in role_tables.items():
-
-        st.write("Full Table Name:", full_name)
-
-        st.write("Schema:", info["schema_name"])
-
-        st.write("Table:", info["table_name"])
-
-        st.write("Description:", info["description"])
-
-        st.write("Primary Keys:", info["primary_keys"])
-
-        st.dataframe(info["columns"])
-
-else:
-
-    st.warning("No Role-related tables found.")
-
-st.subheader("User Role Relationships")
-
-role_relationships = [
-    relation
-    for relation in knowledge["relationships"]
-    if "AspNetRole" in relation["from_table"]
-    or "AspNetRole" in relation["to_table"]
-    or "AspNetUser" in relation["from_table"]
-    or "AspNetUser" in relation["to_table"]
-]
-
-st.json(role_relationships)
